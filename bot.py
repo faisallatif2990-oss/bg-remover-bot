@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,6 +38,10 @@ WORKDIR = Path(os.environ.get("BGREMOVER_WORKDIR", Path(__file__).parent / "tmp"
 WORKDIR.mkdir(parents=True, exist_ok=True)
 MAX_DOWNLOAD_MB = 20
 MAX_UPLOAD_MB = 50
+# Hard cap on one photo's processing. If inference ever stalls (e.g. a
+# throttled CPU), the user gets a clear reply instead of "Working on it…"
+# forever. Warm photos take ~1 s; 90 s is far above any legitimate time.
+PROCESS_TIMEOUT_S = 90
 
 # ---------------------------------------------------------------- menu
 MENU = [
@@ -47,7 +52,7 @@ MENU = [
 START_TEXT = (
     "👋 *Welcome to the Background Remover!*\n\n"
     "Send a photo and I will remove its background — free, unlimited, "
-    "no watermark. You get a transparent PNG back.\n\n"
+    "no watermark. You get a transparent PNG back, usually in just a few seconds.\n\n"
     "📌 *Limits:* send images up to 20 MB; results up to 50 MB.\n"
     "🔒 *Privacy:* your files are deleted from our server right after "
     "processing. We never keep them, and we never log what is inside them.\n\n"
@@ -59,8 +64,7 @@ HELP_TEXT = (
     "1. Send a photo (as a photo or as a file — JPG, PNG, WebP, BMP, TIFF or HEIC).\n"
     "2. I remove the background and send you a transparent PNG.\n"
     "3. Use it for product photos, stickers, profile pictures — anything.\n\n"
-    "Free, unlimited, no watermark. The first photo takes a little longer "
-    "while the model loads (one time only) — after that it is fast.\n\n"
+    "Free, unlimited, no watermark — usually just a few seconds per photo.\n\n"
     "Limits: images up to 20 MB in, results up to 50 MB out. "
     "Your files are deleted right after processing.\n"
     "Stuck? Send /cancel to start over."
@@ -203,8 +207,18 @@ async def _do_process(update, context, session):
             pass
     else:
         await msg.reply_text(note)
+    t_start = time.monotonic()
     try:
-        result = await asyncio.to_thread(bgremove.remove_background, src, out)
+        result = await asyncio.wait_for(
+            asyncio.to_thread(bgremove.remove_background, src, out),
+            timeout=PROCESS_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        log.warning("processing timed out after %ss", PROCESS_TIMEOUT_S)
+        await msg.reply_text(
+            "❌ That photo is taking too long on our server "
+            f"(over {PROCESS_TIMEOUT_S} seconds). Please try a smaller photo, or send /cancel.")
+        cleanup_session(context)
+        return
     except BgError as e:
         await msg.reply_text(f"❌ {e}\n\nTry again with a different photo, or send /cancel.")
         cleanup_session(context)
@@ -227,7 +241,9 @@ async def _do_process(update, context, session):
         log.exception("send failed")
         await msg.reply_text("❌ I made the file but couldn't send it (Telegram limit). Try a smaller image.")
     cleanup_session(context)
-    await msg.reply_text("✅ Done! Your file was deleted from our server.\n\nSend another photo any time 👇",
+    dt = time.monotonic() - t_start
+    log.info("photo done in %.2fs", dt)
+    await msg.reply_text(f"✅ Done in {dt:.1f}s! Your file was deleted from our server.\n\nSend another photo any time 👇",
                          reply_markup=menu_markup())
 
 
@@ -239,7 +255,7 @@ async def on_callback(update, context):
         await q.answer()
         await q.edit_message_text(
             "🎨 *Remove Background*\n\nSend a photo or image (JPG, PNG, WebP). "
-            "The first photo takes a little longer while the model loads (one time only).",
+            "Usually just a few seconds per photo.",
             parse_mode=ParseMode.MARKDOWN)
     elif data == "act:help":
         await q.answer()
@@ -312,9 +328,22 @@ def build_app():
     return app
 
 
+def _warmup_in_background():
+    """Load the model + run one tiny inference in a background thread, so
+    the first real photo never pays the load cost. Failures only log —
+    the first photo then loads the model itself, as before."""
+    try:
+        bgremove.warmup()
+    except Exception:
+        log.exception("model warm-up failed; first photo will load it")
+
+
 def main():
     mode = os.environ.get("MODE", "polling").lower()
     app = build_app()
+    # Warm up in the background: the webhook/polling starts serving
+    # immediately, and the model loads behind it.
+    threading.Thread(target=_warmup_in_background, daemon=True).start()
     if mode == "webhook":
         url = os.environ.get("WEBHOOK_URL")
         port = int(os.environ.get("PORT", "8443"))

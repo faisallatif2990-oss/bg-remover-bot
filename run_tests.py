@@ -386,7 +386,8 @@ async def main():
               "- Output is a real transparent PNG (RGBA, real alpha channel).",
               "- Files are deleted from the server after processing (session tmp dirs removed in cleanup_session).",
               "- Telegram size limits enforced: 20 MB download, 50 MB upload.",
-              "- The u2net model downloads once (~176 MB) on first use; the Docker build pre-downloads it.",
+              "- The lightweight u2netp model (~4 MB) is the default; the Docker build pre-downloads it and u2net.",
+              "- Inference runs on a downscaled copy (max 640 px side); only the alpha mask is upscaled, so output keeps input size.",
               ]
     if failed:
         lines.append("## FAILURES — not working")
