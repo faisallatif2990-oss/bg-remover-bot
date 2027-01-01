@@ -1,0 +1,5 @@
+python-telegram-bot[job-queue,webhooks]==22.7
+rembg[cpu]==2.0.100
+Pillow==13.0.0
+pillow-heif==1.9.0
+httpx==0.28.1
