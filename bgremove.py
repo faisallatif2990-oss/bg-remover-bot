@@ -50,6 +50,36 @@ exhaustion on Railway's small shared container, not slow code:
 
 Real implementation only. Errors raise BgError with a user-friendly
 message the bot can send straight to the user.
+Fix round 2 (1 Jan 2027, after the live retest of fix 1: 17 PASS / 7 FAIL
+on files <=20 MB across two runs). The dominant failure moved to the SEND
+side: 6x "I made the file but couldn't send it (Telegram limit)" — the bot
+processed the photo but the upload failed, and the code then sent a
+misleading "Done in 22.7s!" anyway. Root cause, verified in the installed
+python-telegram-bot 22.7: a document upload is bounded by
+`media_write_timeout` = 20 s by default, so a 21.1 MB result needs >1 MB/s
+sustained upload on Railway's shared link or the send times out — and the
+failure is non-deterministic because the uplink speed varies. The matching
+fixes (longer timeouts, send retry, honest Done) live in bot.py and are
+specified in BG-FIX-2-20270101.md — this file cannot make them.
+
+What THIS file can do — shrink the upload, which is the scarce resource:
+- Transparent pixels' RGB is irrelevant (every correct compositor ignores
+  it), but the pipeline kept the original photo's noisy RGB under the
+  transparent area, and PNG's DEFLATE cannot compress that noise. Zeroing
+  RGB where alpha == 0 is visually lossless (verified: alpha identical,
+  RGB identical everywhere alpha > 0) and cuts outputs 35-99%.
+- PNG compress_level 6 instead of 1: level 9 buys ~nothing over 6 on
+  photographic RGB (+0.0-0.7 MB) while taking 8-26 s to encode on this VM;
+  optimize=True buys ~nothing and doubles encode time. Level 6 is the
+  sweet spot.
+- Measured on the 12 in-limit stress files (this VM, .venv): worst output
+  21.1 MB -> 13.1 MB (18/20 MB files), 15.6 -> 5.8 MB (12 MB file),
+  17.3 -> 6.4 MB (3 MB file). All 12 outputs <= 13.1 MB after the fix.
+  The zeroing is banded (256-row bands) so the extra transient memory is
+  ~12 MB, not a second full-size copy (~100 MB) — the container is small
+  and the whole failure mode is resource exhaustion.
+- numpy is a rembg dependency, so it is always present; the zeroing is
+  still guarded so a failure there can never fail a photo.
 """
 import gc
 import logging
@@ -58,6 +88,13 @@ import threading
 import time
 
 from PIL import Image
+
+try:
+    import numpy as np
+    _NUMPY_OK = True
+except Exception:
+    np = None
+    _NUMPY_OK = False
 
 try:
     import pillow_heif
@@ -197,6 +234,35 @@ def _infer_with_retry(session, small):
         return remove(small, session=session, only_mask=True)
 
 
+def _zero_transparent_rgb(rgb_img, mask):
+    """Set RGB to 0 wherever the alpha mask is 0 (fully transparent).
+
+    Those pixels are invisible in every correct compositor, so the output
+    looks identical — but their original photo RGB is noise PNG cannot
+    compress, while constant 0 compresses to almost nothing. Measured
+    35-99% smaller outputs on the stress files.
+
+    Banded (256 rows at a time) so the extra transient memory is ~12 MB:
+    a whole-image numpy copy would be a second ~50 MB buffer on top of the
+    image itself, on a container where the whole failure mode is memory.
+    Never raises: the caller guards it, so an optimization can never fail
+    a photo.
+    """
+    if not _NUMPY_OK:
+        return
+    w, h = rgb_img.size
+    band = 256
+    for y0 in range(0, h, band):
+        y1 = min(h, y0 + band)
+        box = (0, y0, w, y1)
+        m = np.array(mask.crop(box))
+        if not (m == 0).any():
+            continue
+        a = np.array(rgb_img.crop(box))
+        a[m == 0] = 0
+        rgb_img.paste(Image.fromarray(a, "RGB"), box)
+
+
 def remove_background(in_path, out_path):
     """Remove the background from an image -> transparent PNG (real alpha),
     at the input's own size (up to MAX_OUTPUT_SIDE px longest side; bigger
@@ -246,15 +312,27 @@ def remove_background(in_path, out_path):
             # BILINEAR, not LANCZOS: the alpha mask is smooth, so the
             # result is visually identical and the upscale is ~3x faster.
             mask = mask.resize((w, h), Image.BILINEAR)
+        # Zero the RGB under fully transparent pixels (see
+        # _zero_transparent_rgb): invisible, but cuts the PNG by 35-99%.
+        # Guarded so an optimization failure can never fail the photo.
+        try:
+            _zero_transparent_rgb(work, mask)
+        except Exception:
+            log.warning("transparent-RGB zeroing failed; saving unoptimized",
+                        exc_info=True)
         out = work
         # putalpha converts RGB -> RGBA in place: no extra full-size copy.
         out.putalpha(mask)
         del mask  # free the mask before the save
         _check_deadline(t0)
-        # compress_level=1: measured 4x faster than the default (6) on a
-        # 3000x2000 RGBA (0.45 s vs 1.89 s) for ~18% bigger file — still far
-        # under Telegram's 50 MB cap. Level 0 is faster still but 4x the size.
-        out.save(out_path, "PNG", compress_level=1)
+        # compress_level=6: measured on the 12 stress files — level 9 buys
+        # ~nothing over 6 on photographic RGB (+0.0-0.7 MB) while taking
+        # 8-26 s to encode; optimize=True buys ~nothing and doubles encode
+        # time. Level 1 was 4x faster to encode but ~18% bigger, and the
+        # upload — not the encode — is the scarce resource (Telegram's
+        # 20 s media write timeout). Worst output after zeroing + level 6:
+        # 13.1 MB (was 21.1 MB).
+        out.save(out_path, "PNG", compress_level=6)
         del out
         _check_upload_size(out_path)
         log.info("removed background in %.2fs (model=%s, input=%dx%d, output=%dx%d, inference side=%d)",
