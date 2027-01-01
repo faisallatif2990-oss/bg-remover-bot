@@ -80,6 +80,40 @@ What THIS file can do — shrink the upload, which is the scarce resource:
   and the whole failure mode is resource exhaustion.
 - numpy is a rembg dependency, so it is always present; the zeroing is
   still guarded so a failure there can never fail a photo.
+Fix round 3 (1 Jan 2027, after the live retest of fix 2: 23 PASS / 1 FAIL
+on files <=20 MB across two runs — the send problem is GONE, zero
+"couldn't send" failures). The ONE remaining failure: test-14mb.png hung
+in run 2 (>90 s, no result, no timeout message), while the same file took
+5.0 s in run 1 and the byte-identical test-15mb.png took 13.4 s / 15.0 s.
+Stage-profiled locally (this VM): NOTHING in the pipeline is slow —
+inference 0.8-1.3 s, open/load 0.2-0.8 s, cap resize 0-0.8 s, mask
+upscale 0.03-0.06 s, zeroing 0.15-0.57 s — except the PNG save at level 6,
+3.0-3.8 s for the contentful 4000 px images. So the >90 s hang is the
+environment (Railway shared-CPU throttling) hitting the longest stage,
+and then the 90 s timeout reply itself failing to send (connect timeout,
+bot.py stop-point #4) — a silent hang needs BOTH. What THIS file can do:
+1. PNG level 6 -> 4: measured L6 3.0-3.8 s, L4 1.5-2.4 s (+0.1-0.2 MB),
+   L1 0.9-1.3 s (+0.7-1.3 MB). L4 cuts the longest stage ~40% for ~1%
+   bigger upload (worst output 13.13 -> ~13.25 MB — the upload was
+   already proven fine in retest 2, zero send failures).
+2. Inference in a daemon thread with a 60 s join timeout: a stuck
+   inference raises BgError at ~60 s and the bot sends the user a clear
+   message, instead of waiting for bot.py's 90 s wait_for whose timeout
+   reply can itself fail to connect. (The timeout REPLY retry itself lives
+   in bot.py — still in the backlog in BG-FIX-2-20270101.md.)
+3. Pre-save deadline 60 s: the save is the longest remaining stage, so
+   starting it after 60 s elapsed risks blowing past the 90 s wait_for.
+4. Stage-timing logs (open / inference / mask / zeroing / save, with
+   elapsed seconds) so the next hang can be located to a stage from
+   Railway logs alone. Download/send stages live in bot.py — their logs
+   are part of the same backlog item.
+5. ONNX intra/inter-op threads = 1 (env REMBG_ORT_THREADS): measured
+   identical to default on a 4-vCPU VM (1.15 s mean both ways), and
+   deterministic single-threaded inference on a 1-vCPU container.
+NOT done here: the fully-transparent-mask fast path was measured and
+dropped — the mask is not 100% transparent (extrema shows nonzero alpha)
+and zeroing is only 0.15-0.57 s. The 4000 px output cap stays: with L4
+the save is fast enough, and changing output resolution is not needed.
 """
 import gc
 import logging
@@ -125,6 +159,28 @@ MAX_OUTPUT_SIDE = int(os.environ.get("REMBG_MAX_OUTPUT_SIDE", "4000"))
 # timeout fires, so the worker thread exits promptly instead of lingering
 # and hogging the shared CPU for the next photo.
 PROCESS_DEADLINE_S = float(os.environ.get("REMBG_DEADLINE_S", "75"))
+# Deadline before the PNG save starts (fix round 3): the save is the
+# longest remaining stage (1.5-2.4 s local at level 4 for a 4000 px image,
+# 10-30 s on a throttled shared CPU), so starting it after 60 s elapsed
+# risks blowing past the bot's 90 s wait_for and leaving the user with
+# silence. Checked in addition to PROCESS_DEADLINE_S.
+PRE_SAVE_DEADLINE_S = float(os.environ.get("REMBG_PRE_SAVE_DEADLINE_S", "60"))
+# Hard cap on one inference call (fix round 3). Inference normally takes
+# ~1 s; 60 s is 60x headroom and only fires in a genuine stall. Runs in a
+# daemon thread so a stuck inference cannot hang the caller: on timeout we
+# raise BgError and the bot sends the user a clear message instead of
+# silence at 90 s.
+INFER_TIMEOUT_S = float(os.environ.get("REMBG_INFER_TIMEOUT_S", "60"))
+# PNG compress level (fix round 3): measured on the 4 contentful big files
+# (4000x3200 / 3750x3000 RGBA) — L6 3.0-3.8 s, L4 1.5-2.4 s (+0.1-0.2 MB),
+# L1 0.9-1.3 s (+0.7-1.3 MB). L4 is the sweet spot: ~40% faster save for
+# ~1% bigger upload (worst output 13.13 -> ~13.25 MB).
+PNG_COMPRESS_LEVEL = int(os.environ.get("REMBG_PNG_LEVEL", "4"))
+# ONNX intra/inter-op threads (fix round 3): 1 = deterministic
+# single-threaded inference on a 1-vCPU container. Measured identical to
+# default on a 4-vCPU VM (1.15 s mean both ways). 0 leaves onnxruntime's
+# default.
+ORT_THREADS = int(os.environ.get("REMBG_ORT_THREADS", "1"))
 
 _SESSION = None
 # Guards session CREATION only. Inference itself is deliberately NOT
@@ -172,12 +228,25 @@ def _get_session():
                     import onnxruntime as ort
                     opts = ort.SessionOptions()
                     opts.enable_cpu_mem_arena = False
+                    if ORT_THREADS > 0:
+                        # Deterministic single-threaded inference on a
+                        # 1-vCPU container; measured identical to default
+                        # on a 4-vCPU VM (1.15 s mean both ways).
+                        opts.intra_op_num_threads = ORT_THREADS
+                        opts.inter_op_num_threads = ORT_THREADS
                     _SESSION = new_session(MODEL_NAME, sess_opts=opts)
                 except Exception:
                     log.warning("custom ONNX session options failed; using defaults",
                                 exc_info=True)
                     _SESSION = new_session(MODEL_NAME)
     return _SESSION
+
+
+def _stage(t0, name):
+    """One log line per pipeline stage with elapsed seconds (fix round 3):
+    if a photo ever hangs on Railway again, the last stage line in the
+    logs locates the stall without any other evidence."""
+    log.info("stage %-14s at %.2fs", name, time.monotonic() - t0)
 
 
 def warmup():
@@ -211,14 +280,46 @@ def _check_upload_size(path):
         )
 
 
-def _check_deadline(t0):
+def _check_deadline(t0, limit=None):
     """Abort with a clear error if the throttled CPU has stalled so long
     that the photo cannot finish in time anyway. Lets the worker thread
     exit promptly instead of lingering past the bot's 90 s timeout."""
-    if time.monotonic() - t0 > PROCESS_DEADLINE_S:
+    limit = PROCESS_DEADLINE_S if limit is None else limit
+    if time.monotonic() - t0 > limit:
         raise BgError(
             "That photo is taking too long on our server "
-            f"(over {PROCESS_DEADLINE_S:.0f} seconds). Please try a smaller photo.")
+            f"(over {limit:.0f} seconds). Please try a smaller photo.")
+
+
+def _infer_with_timeout(session, small):
+    """Run inference in a daemon thread and join with a hard timeout (fix
+    round 3). Inference normally takes ~1 s; a 60 s join timeout only fires
+    in a genuine stall, and then we raise BgError immediately — the bot
+    sends the user a clear message at ~60 s instead of silence at 90 s
+    (bot.py's wait_for timeout reply can itself fail to connect). The
+    daemon thread keeps running if it ever finishes; its result is
+    discarded, it holds no file handles, and it cannot block process exit.
+    The zombie-thread cost is the same as bot.py's wait_for cancellation —
+    this just fires 30 s earlier, with a message the user actually gets."""
+    result = {}
+
+    def _run():
+        try:
+            result["mask"] = _infer_with_retry(session, small)
+        except Exception as e:  # captured, never unhandled in the thread
+            result["error"] = e
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(INFER_TIMEOUT_S)
+    if th.is_alive():
+        log.warning("inference exceeded %.0fs; abandoning the call", INFER_TIMEOUT_S)
+        raise BgError(
+            "That photo is taking too long on our server "
+            f"(over {INFER_TIMEOUT_S:.0f} seconds). Please try a smaller photo.")
+    if "error" in result:
+        raise result["error"]
+    return result["mask"]
 
 
 def _infer_with_retry(session, small):
@@ -275,12 +376,14 @@ def remove_background(in_path, out_path):
     if ext in (".heic", ".heif") and not HEIF_OK:
         raise BgError(
             "HEIC support is not installed on this server. Send JPG/PNG/WebP instead.")
+    log.info("processing %s (%.1f MB)", in_path, os.path.getsize(in_path) / (1024 * 1024))
     try:
         img = Image.open(in_path)
         img.load()
     except Exception:
         raise BgError(
             "Could not read this image. Send a JPG, PNG, WebP, BMP, TIFF or HEIC image.")
+    _stage(t0, "open+load")
     try:
         if img.mode != "RGB":
             img = img.convert("RGB")
@@ -296,6 +399,7 @@ def remove_background(in_path, out_path):
             del img  # free the full-size original now
             log.info("input %dx%d capped to %dx%d for processing",
                      orig_w, orig_h, work.size[0], work.size[1])
+        _stage(t0, "cap-resize")
         w, h = work.size
         # Downscale for inference; the mask is upscaled back afterwards.
         inf_scale = min(1.0, MAX_INFERENCE_SIDE / max(w, h))
@@ -304,14 +408,19 @@ def remove_background(in_path, out_path):
         # Get the session first (creation is locked inside _get_session).
         # Inference runs WITHOUT a lock: ONNX sessions are thread-safe, and
         # serializing inference would let one stuck photo block all later ones.
+        # It runs in a daemon thread with a hard join timeout (fix round 3):
+        # a stuck inference raises BgError at ~60 s instead of hanging the
+        # caller until bot.py's 90 s wait_for.
         session = _get_session()
-        mask = _infer_with_retry(session, small)
+        mask = _infer_with_timeout(session, small)
         del small  # free the inference copy now
+        _stage(t0, "inference")
         _check_deadline(t0)
         if mask.size != (w, h):
             # BILINEAR, not LANCZOS: the alpha mask is smooth, so the
             # result is visually identical and the upscale is ~3x faster.
             mask = mask.resize((w, h), Image.BILINEAR)
+        _stage(t0, "mask-upscale")
         # Zero the RGB under fully transparent pixels (see
         # _zero_transparent_rgb): invisible, but cuts the PNG by 35-99%.
         # Guarded so an optimization failure can never fail the photo.
@@ -320,24 +429,36 @@ def remove_background(in_path, out_path):
         except Exception:
             log.warning("transparent-RGB zeroing failed; saving unoptimized",
                         exc_info=True)
+        _stage(t0, "zeroing")
         out = work
         # putalpha converts RGB -> RGBA in place: no extra full-size copy.
         out.putalpha(mask)
         del mask  # free the mask before the save
-        _check_deadline(t0)
-        # compress_level=6: measured on the 12 stress files — level 9 buys
-        # ~nothing over 6 on photographic RGB (+0.0-0.7 MB) while taking
-        # 8-26 s to encode; optimize=True buys ~nothing and doubles encode
-        # time. Level 1 was 4x faster to encode but ~18% bigger, and the
-        # upload — not the encode — is the scarce resource (Telegram's
-        # 20 s media write timeout). Worst output after zeroing + level 6:
-        # 13.1 MB (was 21.1 MB).
-        out.save(out_path, "PNG", compress_level=6)
+        # Pre-save deadline (fix round 3): the save is the longest
+        # remaining stage, so starting it after 60 s risks blowing past
+        # the bot's 90 s wait_for and leaving the user with silence.
+        _check_deadline(t0, limit=PRE_SAVE_DEADLINE_S)
+        # compress_level=4 (fix round 3): measured on the 4 contentful big
+        # files — L6 3.0-3.8 s, L4 1.5-2.4 s (+0.1-0.2 MB), L1 0.9-1.3 s
+        # (+0.7-1.3 MB). L4 cuts the longest stage ~40% for ~1% bigger
+        # upload (worst output 13.13 -> ~13.25 MB — the upload was already
+        # proven fine in retest 2, zero send failures).
+        out.save(out_path, "PNG", compress_level=PNG_COMPRESS_LEVEL)
         del out
+        # Free the working RGB(A) buffer now, not at return: in the no-cap
+        # branch work IS img (same object), so both names must go; in the
+        # cap branch img was already deleted above.
+        del work
+        try:
+            del img
+        except NameError:
+            pass
+        _stage(t0, "save")
         _check_upload_size(out_path)
-        log.info("removed background in %.2fs (model=%s, input=%dx%d, output=%dx%d, inference side=%d)",
+        log.info("removed background in %.2fs (model=%s, input=%dx%d, output=%dx%d, inference side=%d, out=%.2f MB)",
                  time.monotonic() - t0, MODEL_NAME, orig_w, orig_h, w, h,
-                 min(MAX_INFERENCE_SIDE, max(w, h)))
+                 min(MAX_INFERENCE_SIDE, max(w, h)),
+                 os.path.getsize(out_path) / (1024 * 1024))
         return out_path
     except BgError:
         raise
